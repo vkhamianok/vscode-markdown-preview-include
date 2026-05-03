@@ -4,6 +4,7 @@ import * as vscode from 'vscode'
 import MarkdownIt = require('markdown-it')
 import StateCore = require('markdown-it/lib/rules_core/state_core');
 import IncludeSettings from './includeSettings'
+import { beginParentRender, getParentFiles, normalizeFile, registerIncludedFile } from './includeDependencies'
 
 // Default settings
 const DEFAULT_COMMONMARK_REGEX: boolean = true
@@ -23,6 +24,41 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
         settings = { }
     }
 
+    function getOpenTextDocumentContent(file: string): string | undefined {
+        const normalizedFile = normalizeFile(file)
+        for (const document of vscode.workspace.textDocuments) {
+            if (document.uri.scheme === 'file' && normalizeFile(document.fileName) === normalizedFile) {
+                return document.getText()
+            }
+        }
+        return undefined
+    }
+
+    function getFileContent(file: string): string | undefined {
+        const openDocumentContent = getOpenTextDocumentContent(file)
+        if (openDocumentContent !== undefined) {
+            return openDocumentContent
+        }
+        if (fs.existsSync(file)) {
+            return fs.readFileSync(file, 'utf8')
+        }
+        return undefined
+    }
+
+    function findParentFileForContent(content: string, fallbackFile: string | undefined): string | undefined {
+        if (fallbackFile !== undefined && getFileContent(fallbackFile) === content) {
+            return fallbackFile
+        }
+
+        for (const parentFile of getParentFiles()) {
+            if (getFileContent(parentFile) === content) {
+                return parentFile
+            }
+        }
+
+        return fallbackFile
+    }
+
     /** Replace include mark in parent content with assemblied child content */
     function replace(
         regexResult: RegExpExecArray,
@@ -32,10 +68,12 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
         childName: string,
         notFoundMessage: string,
         circulareMessage: string,
-        processedFiles: String[]): string {
+        dependencyRootFile: string,
+        processedFiles: string[]): string {
 
         // Assembly path to child file
         const childFile: string = path.resolve(parentFolder, childName)
+        registerIncludedFile(dependencyRootFile, childFile)
 
         // Assembly child content
         let childContent: string
@@ -47,8 +85,8 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
             childContent = circulareMessage.replace('{{FILE}}', childFile).replace('{{PARENT}}', parentFile as string)
         } else {
             // Get child file content and process it
-            childContent = fs.readFileSync(childFile, 'utf8')
-            childContent = execute(childContent, childFile, processedFiles);
+            childContent = getFileContent(childFile) as string
+            childContent = execute(childContent, childFile, dependencyRootFile, processedFiles);
         }
 
         // Execute replace
@@ -58,7 +96,7 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
     }
 
     /** Execute including of child files (execute the transclusion) */
-    function execute(parentContent: string, parentFile: string, processedFiles?: String[]): string {
+    function execute(parentContent: string, parentFile: string, dependencyRootFile: string, processedFiles?: string[]): string {
         // Prepare checking for circulare references
         processedFiles = processedFiles === undefined ? [] : processedFiles.slice()
         if (parentFile !== undefined) {
@@ -90,6 +128,7 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
                             ? DEFAULT_CIRCULAR_MESSAGE
                             : regexResult[2]
                         : settings.circularMessage,
+                    dependencyRootFile,
                     processedFiles
                 )
             }
@@ -106,6 +145,7 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
                     regexResult[1].trim(),
                     (settings.notFoundMessage === undefined ? DEFAULT_NOT_FOUND_MESSAGE : settings.notFoundMessage),
                     (settings.circularMessage === undefined ? DEFAULT_CIRCULAR_MESSAGE : settings.circularMessage),
+                    dependencyRootFile,
                     processedFiles
                 )
             }
@@ -117,20 +157,17 @@ export = function Include(markdown: MarkdownIt, settings: IncludeSettings) {
 
     /** Trigger the execution of include (trigger the transclusion) */
     const trigger: MarkdownIt.Rule<StateCore> = (state: StateCore) => {
-
-        // Check for an active text editor
-        if (vscode.window.activeTextEditor === undefined) {
-            return
-        }
-
-        // Check if there is a file open in the active text editor
-        const file: string = vscode.window.activeTextEditor.document.fileName
+        const activeFile = vscode.window.activeTextEditor === undefined
+            ? undefined
+            : vscode.window.activeTextEditor.document.fileName
+        const file: string | undefined = findParentFileForContent(state.src, activeFile)
         if (file === undefined) {
             return
         }
+        beginParentRender(file)
 
         // Execute transclusion
-        state.src = execute(state.src, file)
+        state.src = execute(state.src, file, file)
     }
 
     // Add plugin to markdown-it parser instance
